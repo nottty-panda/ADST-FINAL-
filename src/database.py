@@ -188,6 +188,9 @@ class MetricsDB:
 
                 deleted = cursor.rowcount
                 if deleted == 0:
+                    # even a DELETE that removes nothing opens a write transaction in sqlite3;
+                    # end it here, otherwise this pooled connection keeps the DB write-locked
+                    conn.commit()
                     break
                 deleted_total += deleted
                 conn.commit()
@@ -200,6 +203,7 @@ class MetricsDB:
             return deleted_total
 
         except Exception as e:
+            conn.rollback()  # never hand a connection with an open transaction back to the pool
             logger.error(f"cleanup failed: {e}")
             return 0
         finally:

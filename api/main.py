@@ -1,14 +1,34 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, HTTPException, Query
-from src.config import API_HOST, API_PORT, DATABASE_PATH
+from src.collector import MetricsCollector
+from src.config import API_HOST, API_PORT, DATABASE_PATH, COLLECTOR_ENABLED
 from src.database import MetricsDB
 from src.detector import AnomalyDetector, METRIC_NAMES
-from datetime import datetime
 import logging
 
 logger = logging.getLogger(__name__)
-app = FastAPI(title="PerformanceAnomalyDetector")
 db = MetricsDB(DATABASE_PATH)
 detector = AnomalyDetector(db)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # run the collector inside the API process so data keeps flowing while the API is up.
+    # use a single uvicorn worker, otherwise every worker would start its own collector.
+    collector = None
+    if COLLECTOR_ENABLED:
+        collector = MetricsCollector(DATABASE_PATH, db=db)
+        collector.start()
+        app.state.collector = collector
+    else:
+        logger.info("collector disabled (COLLECTOR_ENABLED=false), API is read-only")
+    yield
+    if collector is not None:
+        collector.stop()
+
+
+app = FastAPI(title="PerformanceAnomalyDetector", lifespan=lifespan)
 
 @app.get("/health")
 async def health():

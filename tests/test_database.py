@@ -1,3 +1,4 @@
+import sqlite3
 import pytest
 from datetime import datetime, timedelta
 from src.database import MetricsDB
@@ -58,3 +59,25 @@ def test_delete_old_metrics(db):
     assert len(remaining) == 1
     assert remaining[0][1] == 120.0
 
+
+@pytest.mark.parametrize("old_rows", [0, 2500])
+def test_delete_old_leaves_no_open_transaction(tmp_path, old_rows):
+    """delete_old must not return a connection that still holds the write lock"""
+    db = MetricsDB(str(tmp_path / "lock.db"), pool_size=3)
+    old = (datetime.now() - timedelta(days=40)).isoformat()
+    for _ in range(old_rows):
+        db.insert(old, "cpu_percent", 1.0)
+
+    db.delete_old(days=30)
+
+    assert not any(c.in_transaction for c in list(db.pool.connections.queue))
+    other = sqlite3.connect(str(tmp_path / "lock.db"), timeout=1)
+    try:
+        other.execute(
+            "INSERT INTO metrics (timestamp, metric_name, value) VALUES (?, ?, ?)",
+            (datetime.now().isoformat(), "cpu_percent", 1.0),
+        )
+        other.commit()
+    finally:
+        other.close()
+        db.close()
