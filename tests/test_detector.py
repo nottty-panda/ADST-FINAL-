@@ -367,3 +367,48 @@ class TestSharedBusinessHoursRule:
     def test_detector_uses_the_same_rule(self, detector):
         assert detector._is_business_hours(REFERENCE) is is_business_hours(REFERENCE)
         assert detector._is_business_hours(NIGHT_REFERENCE) is is_business_hours(NIGHT_REFERENCE)
+
+
+# ----------------------------------------------------------------------
+# Noise guard: a breach must also be >= SIGMA_MULTIPLIER standard deviations out
+# ----------------------------------------------------------------------
+
+class TestNoiseGuard:
+    NOISY = {"mean": 100, "std": 20, "min": 60, "max": 140}
+
+    def test_jitter_inside_three_sigma_is_not_anomalous(self, detector):
+        # 30% above baseline, but only 1.5 standard deviations
+        assert detector.is_anomalous("cpu_percent", 130, self.NOISY) is False
+
+    def test_move_beyond_three_sigma_is_anomalous(self, detector):
+        assert detector.is_anomalous("cpu_percent", 170, self.NOISY) is True
+
+    def test_noisy_throughput_needs_a_bigger_drop(self, detector):
+        noisy = {"mean": 1000, "std": 200}
+        assert detector.is_anomalous("queries_per_sec", 700, noisy) is False
+        assert detector.is_anomalous("queries_per_sec", 300, noisy) is True
+
+    def test_missing_or_zero_std_keeps_the_plain_20_percent_rule(self, detector):
+        assert detector.is_anomalous("cpu_percent", 120, {"mean": 100}) is True
+        assert detector.is_anomalous("cpu_percent", 120, {"mean": 100, "std": 0}) is True
+        assert detector.is_anomalous("cpu_percent", 119, {"mean": 100, "std": 0}) is False
+
+    def test_jitter_only_history_has_no_events(self, db, detector):
+        # swings between 60 and 140 every minute: normal for this metric
+        seed_minutes(db, "cpu_percent", DAY_START, [60, 140] * 150)
+
+        assert detector.scan_history(days=7, reference_time=REFERENCE) == []
+
+    def test_real_spike_on_a_noisy_metric_is_still_reported(self, db, detector):
+        seed_minutes(db, "cpu_percent", DAY_START, [60, 140] * 145 + [500] * 10)
+
+        events = detector.scan_history(days=7, reference_time=REFERENCE)
+
+        assert len(events) == 1
+        assert events[0]["peak_value"] == 500
+
+    def test_tiny_values_keep_their_precision_in_the_baseline(self, detector):
+        summary = detector._summarize([0.0101, 0.0099, 0.0103, 0.0097])
+
+        assert summary["mean"] == 0.01
+        assert summary["std"] > 0

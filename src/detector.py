@@ -9,6 +9,12 @@ logger = logging.getLogger(__name__)
 # how far a metric has to move from baseline before we call it an anomaly
 DEVIATION_THRESHOLD = 0.20
 
+# the move must ALSO be this many standard deviations away from the baseline mean.
+# real metrics are jittery (cpu, latency, throughput), so a bare 20% rule flags normal
+# noise. quiet metrics still trigger at 20% (3 * a small std is below 20%); noisy
+# metrics need a bigger move before they count.
+SIGMA_MULTIPLIER = 3.0
+
 
 DROP_METRICS = {"queries_per_sec"}
 
@@ -42,7 +48,6 @@ METRIC_NAMES = [
     "disk_io_percent",
 ]
 
-
 # deviation reported when the baseline mean is exactly 0 (a % change from zero is
 # infinite, and inf is not valid JSON). big enough to always count as "critical".
 ZERO_BASELINE_DEVIATION_PCT = 1000.0
@@ -73,7 +78,13 @@ class AnomalyDetector:
         return ts if isinstance(ts, datetime) else datetime.fromisoformat(ts)
 
     @staticmethod
-    def _summarize(values):
+    def _round(value):
+        # 2 decimals for normal values; keep 4 for tiny ones (e.g. sub-millisecond latency),
+        # otherwise a mean of 0.0123 and a std of 0.004 would both be squashed to 0.01 / 0.0
+        return round(value, 2) if abs(value) >= 1 else round(value, 4)
+
+    @classmethod
+    def _summarize(cls, values):
         if not values:
             return {"mean": None, "std": 0.0, "min": None, "max": None, "count": 0}
 
@@ -81,11 +92,11 @@ class AnomalyDetector:
         std = statistics.stdev(values) if len(values) > 1 else 0.0
 
         return {
-            "mean": round(mean, 2),
-            "std": round(std, 2),
+            "mean": cls._round(mean),
+            "std": cls._round(std),
             # expected range = mean +/- 2 standard deviations
-            "min": round(max(mean - 2 * std, 0), 2),
-            "max": round(mean + 2 * std, 2),
+            "min": cls._round(max(mean - 2 * std, 0)),
+            "max": cls._round(mean + 2 * std),
             "count": len(values),
         }
 
@@ -123,6 +134,11 @@ class AnomalyDetector:
             return deviation_pct <= -threshold_pct
         return deviation_pct >= threshold_pct
 
+    @staticmethod
+    def _is_significant(current_value, baseline_mean, baseline_std):
+        # std missing or 0 (e.g. flat history) means no noise to allow for
+        return abs(current_value - baseline_mean) >= SIGMA_MULTIPLIER * (baseline_std or 0)
+
     def is_anomalous(self, metric_name, current_value, baseline):
         baseline_mean = baseline.get("mean") if baseline else None
         if baseline_mean is None:
@@ -133,7 +149,10 @@ class AnomalyDetector:
             "%s: current=%.2f baseline=%.2f deviation=%.1f%%",
             metric_name, current_value, baseline_mean, deviation_pct,
         )
-        return self._is_breach(metric_name, deviation_pct)
+        return (
+            self._is_breach(metric_name, deviation_pct)
+            and self._is_significant(current_value, baseline_mean, baseline.get("std"))
+        )
 
     def suggest_root_cause(self, metric_name):
         return ROOT_CAUSES.get(metric_name, "investigate recent deploys/config changes")
@@ -210,11 +229,13 @@ class AnomalyDetector:
             for ts, value in self.db.get_metrics(metric_name, start, end):
                 dt = self._to_datetime(ts)
                 bucket = "business_hours" if self._is_business_hours(dt) else "nights"
-                mean = (baseline.get(bucket) or {}).get("mean")
+                stats = baseline.get(bucket) or {}
+                mean = stats.get("mean")
                 if mean is None:
                     continue  # no history for this bucket (a mean of 0 is valid data)
                 deviation_pct = self._deviation_pct(value, mean)
-                if self._is_breach(metric_name, deviation_pct):
+                if (self._is_breach(metric_name, deviation_pct)
+                        and self._is_significant(value, mean, stats.get("std"))):
                     flagged.append((dt, value, deviation_pct, bucket, mean))
 
             events.extend(self._group_into_events(metric_name, flagged, min_readings))
