@@ -42,6 +42,7 @@ METRIC_NAMES = [
     "disk_io_percent",
 ]
 
+
 # deviation reported when the baseline mean is exactly 0 (a % change from zero is
 # infinite, and inf is not valid JSON). big enough to always count as "critical".
 ZERO_BASELINE_DEVIATION_PCT = 1000.0
