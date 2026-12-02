@@ -22,3 +22,7 @@ CACHE_TTL_SECONDS = int(os.getenv("CACHE_TTL_SECONDS", "30"))
 
 # print one log line per HTTP request. turn off (false) for load tests: printing to a console is slow.
 ACCESS_LOG = os.getenv("ACCESS_LOG", "true").lower() in ("1", "true", "yes")
+
+# working hours used to split baselines (Monday to Friday, start inclusive, end exclusive, 0-24)
+BUSINESS_HOURS_START = int(os.getenv("BUSINESS_HOURS_START", "9"))
+BUSINESS_HOURS_END = int(os.getenv("BUSINESS_HOURS_END", "18"))

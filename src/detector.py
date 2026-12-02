@@ -4,6 +4,9 @@ import logging
 import statistics
 from datetime import datetime, timedelta
 
+from src.config import BUSINESS_HOURS_END, BUSINESS_HOURS_START
+from src.correlation import build_incidents, pair_correlations
+
 logger = logging.getLogger(__name__)
 
 # how far a metric has to move from baseline before we call it an anomaly
@@ -60,8 +63,18 @@ EVENT_GAP_MINUTES = 5
 MIN_EVENT_READINGS = 5
 
 
+# a weekday-night or weekend baseline needs at least this many readings (about 5 hours of one-a-minute data),
+# otherwise readings fall back to the general "nights" baseline (all hours outside weekday business hours)
+MIN_SEASONAL_READINGS = 300
+
+
 def is_business_hours(dt):
-    return dt.weekday() < 5 and 9 <= dt.hour < 18
+    """Monday to Friday between BUSINESS_HOURS_START and BUSINESS_HOURS_END (default 09:00 to 18:00)."""
+    return dt.weekday() < 5 and BUSINESS_HOURS_START <= dt.hour < BUSINESS_HOURS_END
+
+
+def is_weekend(dt):
+    return dt.weekday() >= 5
 
 
 class AnomalyDetector:
@@ -108,12 +121,34 @@ class AnomalyDetector:
 
         rows = self.db.get_metrics(metric_name, start, end)
 
-        buckets = {"business_hours": [], "nights": []}
+        # business_hours: weekdays in business hours.
+        # nights:         every other hour (weekends included), the general off-hours baseline.
+        # weeknights / weekends: the same off-hours readings split further, because a Saturday afternoon
+        #                 and a Tuesday midnight are not the same kind of "normal".
+        buckets = {"business_hours": [], "nights": [], "weeknights": [], "weekends": []}
         for ts, value in rows:
-            bucket = "business_hours" if self._is_business_hours(self._to_datetime(ts)) else "nights"
-            buckets[bucket].append(value)
+            dt = self._to_datetime(ts)
+            if self._is_business_hours(dt):
+                buckets["business_hours"].append(value)
+            else:
+                buckets["nights"].append(value)
+                buckets["weekends" if is_weekend(dt) else "weeknights"].append(value)
 
         return {bucket: self._summarize(values) for bucket, values in buckets.items()}
+
+    @staticmethod
+    def _bucket_for(dt, baseline):
+        """Which baseline a reading at time dt is compared with.
+
+        Business hours use their own baseline. Off-hours readings use the weekend or weeknight baseline when
+        it has enough data, and the general nights baseline otherwise (for example in the first days of data).
+        """
+        if is_business_hours(dt):
+            return "business_hours"
+        refined = "weekends" if is_weekend(dt) else "weeknights"
+        if ((baseline.get(refined) or {}).get("count") or 0) >= MIN_SEASONAL_READINGS:
+            return refined
+        return "nights"
 
     # ------------------------------------------------------------------
     # Anomaly detection
@@ -173,7 +208,7 @@ class AnomalyDetector:
         if baseline is None:
             baseline = self.calculate_baseline(metric_name, reference_time=dt)
 
-        bucket = "business_hours" if self._is_business_hours(dt) else "nights"
+        bucket = self._bucket_for(dt, baseline)
         stats = baseline.get(bucket) or {}
 
         if not self.is_anomalous(metric_name, current_value, stats):
@@ -228,7 +263,7 @@ class AnomalyDetector:
 
             for ts, value in self.db.get_metrics(metric_name, start, end):
                 dt = self._to_datetime(ts)
-                bucket = "business_hours" if self._is_business_hours(dt) else "nights"
+                bucket = self._bucket_for(dt, baseline)
                 stats = baseline.get(bucket) or {}
                 mean = stats.get("mean")
                 if mean is None:
@@ -284,3 +319,19 @@ class AnomalyDetector:
     def get_anomalies(self, days=7, min_readings=MIN_EVENT_READINGS):
         """Entry point for the API's GET /anomalies?days=N."""
         return self.scan_history(days=days, min_readings=min_readings)
+
+    def get_incidents(self, days=7, reference_time=None, min_readings=MIN_EVENT_READINGS):
+        """Entry point for the API's GET /incidents?days=N.
+
+        Anomaly events that overlap in time are merged into one incident (CPU and latency spiking
+        together is one problem, not two) with a combined root cause and, for incidents that involve
+        several metrics, how closely those metrics moved together.
+        """
+        events = self.scan_history(days=days, reference_time=reference_time, min_readings=min_readings)
+        incidents = build_incidents(events, gap_minutes=EVENT_GAP_MINUTES)
+        for incident in incidents:
+            if incident["correlated"]:
+                incident["correlation"] = pair_correlations(
+                    self.db, incident["metrics"], incident["start"], incident["end"])
+        logger.info("get_incidents: %d events merged into %d incidents", len(events), len(incidents))
+        return incidents
