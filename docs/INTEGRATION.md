@@ -59,6 +59,7 @@ collection as a percentage of `DISK_IO_MAX_MBPS`.
 | `GET /metrics?name=&start=&end=` | raw readings in a time range, for charts | `db.get_metrics()`, cached |
 | `GET /metrics/latest?name=` | most recent reading of a metric | `db.get_latest()`, index `idx_metric_timestamp` |
 | `GET /anomalies?days=7` | grouped anomaly events, newest first | `detector.get_anomalies()`, cached |
+| `GET /incidents?days=7` | anomaly events merged into incidents, with a combined root cause and correlations | `detector.get_incidents()`, cached |
 | `GET /baseline?name=&days=7` | normal values for a metric, split `business_hours` and `nights` | `detector.calculate_baseline()` |
 
 Endpoints are plain `def` functions, so FastAPI runs the blocking database work in its thread pool.
@@ -82,6 +83,23 @@ because the collector writes every 60 seconds by default.
 
 Limitation: the history scan learns "normal" from the same window it scans. If more than about 10% of that window is anomalous,
 the anomalies inflate the standard deviation and can hide themselves.
+
+## Correlated incidents (`src/correlation.py`)
+
+One real problem often shows up in several metrics at once. `GET /incidents` merges anomaly events that overlap in time
+(or are less than 5 minutes apart) into a single incident:
+
+- `metrics`: every metric involved, and `correlated`: `true` when there is more than one.
+- `severity`: the highest severity of the events in it.
+- `root_cause`: a combined explanation for known combinations, for example CPU + latency means "CPU is saturated and queries are
+  slowing down", latency + throughput drop means "look for lock contention", memory + latency means "memory pressure". Other
+  combinations list the individual hints.
+- `correlation`: the Pearson correlation (-1 to 1) of each pair of metrics, measured on the readings from 30 minutes before
+  to 30 minutes after the incident. A value near 1 means the two metrics moved together. A pair is left out when it cannot be
+  measured (flat series or fewer than 5 shared readings).
+- `events`: the underlying events, the same objects `/anomalies` returns.
+
+`/anomalies` is unchanged.
 
 ## Configuration (`.env`)
 
