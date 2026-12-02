@@ -4,6 +4,8 @@ import logging
 import statistics
 from datetime import datetime, timedelta
 
+from src.correlation import build_incidents, pair_correlations
+
 logger = logging.getLogger(__name__)
 
 # how far a metric has to move from baseline before we call it an anomaly
@@ -284,3 +286,19 @@ class AnomalyDetector:
     def get_anomalies(self, days=7, min_readings=MIN_EVENT_READINGS):
         """Entry point for the API's GET /anomalies?days=N."""
         return self.scan_history(days=days, min_readings=min_readings)
+
+    def get_incidents(self, days=7, reference_time=None, min_readings=MIN_EVENT_READINGS):
+        """Entry point for the API's GET /incidents?days=N.
+
+        Anomaly events that overlap in time are merged into one incident (CPU and latency spiking
+        together is one problem, not two) with a combined root cause and, for incidents that involve
+        several metrics, how closely those metrics moved together.
+        """
+        events = self.scan_history(days=days, reference_time=reference_time, min_readings=min_readings)
+        incidents = build_incidents(events, gap_minutes=EVENT_GAP_MINUTES)
+        for incident in incidents:
+            if incident["correlated"]:
+                incident["correlation"] = pair_correlations(
+                    self.db, incident["metrics"], incident["start"], incident["end"])
+        logger.info("get_incidents: %d events merged into %d incidents", len(events), len(incidents))
+        return incidents

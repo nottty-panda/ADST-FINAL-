@@ -16,6 +16,7 @@ detector = AnomalyDetector(db)
 # repeated identical reads are answered from memory for CACHE_TTL_SECONDS (the collector only writes
 # every COLLECTION_INTERVAL_SECONDS, so results are at most that stale). 0 turns caching off.
 anomalies_cache = TTLCache(ttl_seconds=CACHE_TTL_SECONDS, max_entries=16)
+incidents_cache = TTLCache(ttl_seconds=CACHE_TTL_SECONDS, max_entries=16)
 metrics_cache = TTLCache(ttl_seconds=CACHE_TTL_SECONDS, max_entries=16)
 
 
@@ -102,6 +103,25 @@ def get_anomalies(days: int = Query(7, ge=1, le=30, description="how many days b
         return _json_response(anomalies_cache.get_or_compute(days, scan))
     except Exception as e:
         logger.error(f"anomaly scan failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/incidents")
+def get_incidents(days: int = Query(7, ge=1, le=30, description="how many days back to scan")):
+    """
+    anomaly events merged into incidents: events that overlap in time (CPU and latency spiking
+    together) become one incident with a combined root cause and how closely the metrics moved
+    together. newest first.
+    example: /incidents?days=7
+    """
+    def scan():
+        incidents = detector.get_incidents(days=days)
+        return _to_json({"days": days, "count": len(incidents), "incidents": incidents})
+
+    try:
+        return _json_response(incidents_cache.get_or_compute(days, scan))
+    except Exception as e:
+        logger.error(f"incident scan failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 

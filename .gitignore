@@ -9,3 +9,7 @@ venv/
 .venv/
 data/
 .idea/
+.coverage
+.idea/
+htmlcov/
+.pytest_cache/
