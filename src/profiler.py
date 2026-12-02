@@ -32,11 +32,12 @@ def profile_queries(runs=RUNS):
 
     now = datetime.now()
     end = now.isoformat()
+    latest_ts = db.get_latest("latency_p95")[0]  # an exact timestamp that really exists
     queries = [
         ("get_metrics (7 days)", lambda: db.get_metrics("latency_p95", (now - timedelta(days=7)).isoformat(), end)),
         ("get_metrics (1 day)", lambda: db.get_metrics("latency_p95", (now - timedelta(days=1)).isoformat(), end)),
         ("get_latest", lambda: db.get_latest("latency_p95")),
-        ("get_all_at_time", lambda: db.get_all_at_time(end)),
+        ("get_all_at_time", lambda: db.get_all_at_time(latest_ts)),
     ]
 
     print("--- paste into docs/PERFORMANCE.md ---")
@@ -47,7 +48,10 @@ def profile_queries(runs=RUNS):
             t0 = time.perf_counter()  # perf_counter: time.time() is too coarse on Windows for sub-ms queries
             result = query_func()
             times.append((time.perf_counter() - t0) * 1000)
-            returned = len(result) if hasattr(result, "__len__") else 1
+            if isinstance(result, tuple):  # get_latest returns one (timestamp, value) pair
+                returned = 0 if result[0] is None else 1
+            else:
+                returned = len(result)
 
         avg, p95, worst = sum(times) / len(times), percentile(times, 95), max(times)
         verdict = "OK" if p95 < TARGET_MS else "SLOW (target <100ms)"

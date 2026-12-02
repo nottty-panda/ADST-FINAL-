@@ -59,8 +59,13 @@ def build_endpoints():
     ]
 
 
-def run_load_test(base_url="http://localhost:8000", num_requests=10000, workers=50):
+def run_load_test(base_url="http://localhost:8000", num_requests=10000, workers=50, only=None):
     endpoints = build_endpoints()
+    if only:  # e.g. only="/health" to measure one endpoint on its own
+        endpoints = [e for e in endpoints if e.startswith(only)]
+        if not endpoints:
+            print(f"No endpoint starts with {only!r}")
+            return None
     local = threading.local()
 
     def get_session():
@@ -150,8 +155,9 @@ def main(argv=None):
     parser.add_argument("--url", default="http://localhost:8000")
     parser.add_argument("--requests", type=int, default=10000)
     parser.add_argument("--workers", type=int, default=50)
+    parser.add_argument("--only", default=None, help="test a single endpoint, e.g. --only /health")
     args = parser.parse_args(argv)
-    report = run_load_test(args.url, args.requests, args.workers)
+    report = run_load_test(args.url, args.requests, args.workers, args.only)
     return 0 if report else 1
 
 

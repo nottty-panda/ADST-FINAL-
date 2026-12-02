@@ -16,3 +16,9 @@ DATA_SOURCE = os.getenv("DATA_SOURCE", "system").lower()
 COLLECTOR_ENABLED = os.getenv("COLLECTOR_ENABLED", "true").lower() in ("1", "true", "yes")
 # disk throughput that counts as 100% busy, used to turn MB/s into disk_io_percent
 DISK_IO_MAX_MBPS = float(os.getenv("DISK_IO_MAX_MBPS", "200"))
+
+# seconds the API keeps expensive read results (anomaly scan, range queries) in memory. 0 turns the cache off.
+CACHE_TTL_SECONDS = int(os.getenv("CACHE_TTL_SECONDS", "30"))
+
+# print one log line per HTTP request. turn off (false) for load tests: printing to a console is slow.
+ACCESS_LOG = os.getenv("ACCESS_LOG", "true").lower() in ("1", "true", "yes")

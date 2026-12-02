@@ -83,3 +83,15 @@ class TestRunLoadTest:
 
     def test_returns_none_when_api_is_not_running(self):
         assert run_load_test("http://127.0.0.1:1", num_requests=10, workers=2) is None
+
+
+def test_only_filters_to_a_single_endpoint():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _OkHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        report = run_load_test(f"http://127.0.0.1:{server.server_port}", num_requests=20, workers=2, only="/health")
+    finally:
+        server.shutdown()
+
+    assert list(report["by_endpoint"]) == ["/health"]
+    assert report["success"] == 20
