@@ -89,6 +89,10 @@ with st.sidebar:
     selected_metric = st.selectbox("Metric", METRICS)
     start_dt = st.text_input("Start (ISO)", key="start_dt")
     end_dt = st.text_input("End (ISO)", key="end_dt")
+    max_points = st.number_input(
+        "Max chart points (0 = all)", min_value=0, max_value=10000, value=2000, step=500,
+        help="Long ranges are averaged down to this many points so the chart stays fast.",
+    )
     fetch_clicked = st.button("🔍 Fetch Latest Data", use_container_width=True, type="primary")
 
     st.divider()
@@ -112,11 +116,10 @@ tab_metrics, tab_anomalies = st.tabs(["📈  Metric Data", "🚨  Anomalies"])
 with tab_metrics:
     if fetch_clicked:
         try:
-            resp = requests.get(
-                f"{API_BASE}/metrics",
-                params={"name": selected_metric, "start": start_dt, "end": end_dt},
-                timeout=10,
-            )
+            params = {"name": selected_metric, "start": start_dt, "end": end_dt}
+            if max_points:
+             params["max_points"] =int(max_points)
+            resp = requests.get(f"{API_BASE}/metrics", params=params, timeout=10)
             resp.raise_for_status()
             data = resp.json()
 
@@ -134,11 +137,19 @@ with tab_metrics:
 
                 st.caption(f"Showing **{selected_metric}** · {start_dt} → {end_dt}")
 
+                raw_points = data.get("downsampled_from")
+                if raw_points:
+                    st.caption(
+                    f"Long range: {raw_points} readings averaged into {data['count']} points. "
+                    "Peak uses the highest reading in each group."
+                    )
+                peak = df["max"].max() if "max" in df.columns else df["val"].max()
+
                 col1, col2, col3, col4 = st.columns(4)
-                col1.metric("Data Points", data["count"])
-                col2.metric("Latest", f"{df['val'].iloc[-1]:.1f}")
+                col1.metric("Data Points", raw_points or data["count"])
+                col2.metric("Latest (avg)" if raw_points else "Latest", f"{df['val'].iloc[-1]:.1f}")
                 col3.metric("Average", f"{df['val'].mean():.1f}")
-                col4.metric("Peak", f"{df['val'].max():.1f}")
+                col4.metric("Peak", f"{peak:.1f}")
 
                 st.write("")
                 st.line_chart(df["val"], height=340)
@@ -159,8 +170,8 @@ with tab_metrics:
                 except Exception:
                     pass
 
-                with st.expander("View raw response"):
-                    st.json(data)
+                with st.expander("View raw response (first 20 rows)"):
+                    st.json({**data, "data": data["data"][:20]})
 
         except requests.exceptions.RequestException as e:
             st.error(f"API unavailable — is FastAPI running at {API_BASE}? ({e})")
