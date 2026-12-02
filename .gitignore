@@ -13,3 +13,7 @@ data/
 .idea/
 htmlcov/
 .pytest_cache/
+
+.coverage
+htmlcov/
+.pytest_cache/
