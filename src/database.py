@@ -95,7 +95,7 @@ class MetricsDB:
         try:
             conn.executescript(SCHEMA_SQL)
             conn.commit()
-            print(f"✓ db ready at {self.db_path}")
+            logger.info(f"db ready at {self.db_path}")
         finally:
             self.pool.release_connection(conn)
 
@@ -117,7 +117,7 @@ class MetricsDB:
             conn.commit()
             return cursor.lastrowid
         except Exception as e:
-            print(f"✗ insert failed: {e}")
+            logger.error(f"insert failed: {e}")
             return None
         finally:
             self.pool.release_connection(conn)
