@@ -1,78 +1,115 @@
 # System Integration Guide
 
-This document explains how the data layer, API endpoints, and detector connect to detect performance anomalies and serve data to the dashboard and CLI.
+How the collector, database, detector, API, dashboard and CLI fit together, and how to configure and run them.
 
-## Architecture Overview
+## Architecture overview
 
 ```
-+---------------------+
-|  MetricsCollector   |
-| (APScheduler / 60s) |
++---------------------+   writes every COLLECTION_INTERVAL_SECONDS
+|  MetricsCollector   |   (started and stopped by the API process)
+| (APScheduler)       |
 +----------+----------+
            |
            v
 +---------------------+       +-------------------+
-|  MetricsDB (SQLite) | <----+|  AnomalyDetector  |
-+----------+----------+       +---------+---------+
-           |                            |
-           +-------------+  +-----------+
-                         |  |
-                         v  v
-                  +---------------+
-                  |  FastAPI App  |
-                  |  (api/main)   |
-                  +-------+-------+
-                          |
-           +--------------+--------------+
-           v                             v
-+--------------------+         +--------------------+
-| Streamlit Dashboard|         |    Click CLI       |
-+--------------------+         +--------------------+
+|  MetricsDB (SQLite) | <-----|  AnomalyDetector  |
+|  pool + WAL mode    |       +---------+---------+
++----------+----------+                 |
+           |          +-----------------+
+           v          v
+     +--------------------+
+     |  FastAPI (api/main)|  TTL cache for /anomalies and /metrics
+     +---------+----------+
+               |
+      +--------+---------+
+      v                  v
++-------------+    +-------------+
+|  Streamlit  |    |  Click CLI  |
+|  dashboard  |    |             |
++-------------+    +-------------+
 ```
 
-## API Endpoints and Detector Wiring
+## Running it
 
-The FastAPI application (`api/main.py`) serves as the bridge between storage, detection algorithms, and presentation layers.
+```powershell
+python -m api.main        # starts the API and, inside the same process, the collector
+streamlit run dashboard/app.py
+python -m cli.commands status
+```
 
-### 1. `GET /anomalies`
-- **Purpose**: Returns grouped anomaly events detected across the system over a lookback window (default 7 days).
-- **Wiring**: Calls `detector.get_anomalies(days=days)` on the module-level `AnomalyDetector` instance.
-- **Workflow**:
-  1. The detector retrieves time-series data for all 6 metrics from `MetricsDB.get_metrics()`.
-  2. Readings are compared against dynamic baselines segmented into business hours (Mon-Fri 09:00-18:00) and nights/weekends.
-  3. Consecutive readings deviating by $\ge 20\%$ are grouped into unified anomaly events (filtering out one-off transient blips).
-  4. Each event is assigned a severity (`high` if $> 2\sigma$ from baseline mean, else `medium`) and a root cause hint.
+- The collector runs **inside the API process**. Use a single uvicorn worker, otherwise every worker would start its own collector.
+- `COLLECTOR_ENABLED=false` starts a read-only API (no collector).
+- Keep demo data and real data in separate database files by setting `DATABASE_PATH` (for example `./data/demo.db` and `./data/real.db`).
 
-### 2. `GET /baseline`
-- **Purpose**: Exposes calculated normal operational baselines for a specific metric.
-- **Wiring**: Validates the metric against `METRIC_NAMES` and calls `detector.calculate_baseline(name, days=days)`.
-- **Response**: Returns baseline statistical summaries (`mean`, `std`, `min`, `max`, `count`) split into `business_hours` and `nights`.
+## Data sources
 
-### 3. `GET /metrics`
-- **Purpose**: Provides raw historical time-series data within a time range.
-- **Wiring**: Directly queries `db.get_metrics(name, start, end)` and formats the results for time-series charts.
+| `DATA_SOURCE` | What the collector records |
+|---|---|
+| `system` (default) | `cpu_percent`, `memory_percent` and `disk_io_percent` from the host (via `psutil`); `queries_per_sec`, `latency_p50` and `latency_p95` from timing 50 small queries against the metrics database on every collection |
+| `synthetic` | random but realistic values (used for demos and tests) |
 
-### 4. `GET /metrics/latest`
-- **Purpose**: Retrieves the most recent recorded value and timestamp for a metric.
-- **Wiring**: Queries `db.get_latest(name)` using index-backed query `idx_metric_timestamp`.
+If `psutil` is missing, the collector falls back to `synthetic` and logs a warning. Disk I/O is the throughput since the last
+collection as a percentage of `DISK_IO_MAX_MBPS`.
 
-### 5. `GET /health`
-- **Purpose**: Simple liveness probe returning `{"status": "ok"}`.
+## API endpoints
 
-## Database Contracts
+| Endpoint | Purpose | Wiring |
+|---|---|---|
+| `GET /health` | liveness probe, returns `{"status": "ok"}` | none |
+| `GET /metrics?name=&start=&end=` | raw readings in a time range, for charts | `db.get_metrics()`, cached |
+| `GET /metrics/latest?name=` | most recent reading of a metric | `db.get_latest()`, index `idx_metric_timestamp` |
+| `GET /anomalies?days=7` | grouped anomaly events, newest first | `detector.get_anomalies()`, cached |
+| `GET /baseline?name=&days=7` | normal values for a metric, split `business_hours` and `nights` | `detector.calculate_baseline()` |
 
-- **Metrics Stored**:
-  - `queries_per_sec`: Throughput (drop indicates anomaly).
-  - `latency_p50`: Median latency (spike indicates anomaly).
-  - `latency_p95`: 95th percentile latency (spike indicates anomaly).
-  - `cpu_percent`: CPU utilization percentage (spike indicates anomaly).
-  - `memory_percent`: Memory utilization percentage (spike indicates anomaly).
-  - `disk_io_percent`: Disk I/O percentage (spike indicates anomaly).
-- **Query Interface**:
-  - `MetricsDB.get_metrics(metric_name, start, end)` returns a list of `(timestamp_iso, value)` tuples.
+Endpoints are plain `def` functions, so FastAPI runs the blocking database work in its thread pool.
 
-## Retention and Cleanup
+**Caching.** `/anomalies` and `/metrics` keep their finished JSON text for `CACHE_TTL_SECONDS` (default 30, `0` turns it off), keyed
+by the request parameters. Concurrent cache misses are computed once. Results can therefore be up to 30 seconds old, which is fine
+because the collector writes every 60 seconds by default.
 
-To maintain database performance and prevent unbounded growth:
-- `MetricsDB.delete_old(days=30)` executes batched deletes in chunks of 1,000 rows (`DELETE ... LIMIT 1000`) based on timestamps older than the cutoff.
-- `MetricsCollector.collect()` schedules cleanup automatically every 100 collection cycles (~100 minutes).
+## How anomalies are detected
+
+1. **Baseline:** the mean and standard deviation of the last 7 days, calculated separately for business hours
+   (Monday to Friday, 09:00 to 18:00) and nights (every other hour, including weekends).
+2. **A reading counts as a breach when both are true:**
+   - it is at least 20% away from the baseline mean (a rise for every metric, a drop for `queries_per_sec`), and
+   - it is at least 3 standard deviations away from the mean (`SIGMA_MULTIPLIER`), so normal jitter on noisy metrics is ignored.
+3. **Events:** breaches less than 5 minutes apart are merged into one event, and the history scan only reports events with at least
+   5 breaching readings, which removes one-off blips.
+4. **Severity** by size of the deviation: `critical` at 50% or more, `warning` at 30% or more, otherwise `info`.
+5. **Root cause hint** per metric: slow queries (latency), locks (throughput drop), query profiler (CPU), memory leak (memory),
+   excessive logging (disk I/O).
+
+Limitation: the history scan learns "normal" from the same window it scans. If more than about 10% of that window is anomalous,
+the anomalies inflate the standard deviation and can hide themselves.
+
+## Configuration (`.env`)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DATABASE_PATH` | `./data/metrics.db` | SQLite file |
+| `COLLECTION_INTERVAL_SECONDS` | `60` | how often the collector records the 6 metrics |
+| `METRICS_RETENTION_DAYS` | `30` | rows older than this are deleted |
+| `LOG_LEVEL` | `DEBUG` | Python logging level |
+| `API_HOST` / `API_PORT` | `localhost` / `8000` | where the API listens |
+| `DATA_SOURCE` | `system` | `system` or `synthetic` |
+| `COLLECTOR_ENABLED` | `true` | start the collector together with the API |
+| `DISK_IO_MAX_MBPS` | `200` | disk throughput that counts as 100% busy |
+| `CACHE_TTL_SECONDS` | `30` | API cache lifetime, `0` = off |
+| `ACCESS_LOG` | `true` | one log line per HTTP request (turn off for load tests) |
+
+## Database contract
+
+- Metrics stored: `queries_per_sec` (a drop is an anomaly), `latency_p50`, `latency_p95`, `cpu_percent`, `memory_percent` and
+  `disk_io_percent` (a rise is an anomaly).
+- `MetricsDB.get_metrics(name, start, end)` returns a list of `(timestamp_iso, value)` tuples, oldest first.
+- Values must be 0 or more; the schema rejects negative numbers.
+
+## Retention and cleanup
+
+`src/retention.py` deletes readings older than `METRICS_RETENTION_DAYS`, in batches of 1,000 rows so the database is never locked for long.
+
+- The collector runs it automatically every 100 collections.
+- By hand: `python -m src.retention --dry-run` counts the rows that would go, `python -m src.retention` deletes them,
+  and `--days N` changes the cutoff.
+- Seeded demo data older than the retention period is deleted too. Reseed with `python -m scripts.seed_history --reset --inject`.

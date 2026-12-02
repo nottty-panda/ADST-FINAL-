@@ -1,12 +1,11 @@
-import sys
-sys.path.insert(0, '.')
 import math
 import random
 import time
 from datetime import datetime
 from apscheduler.schedulers.background import BackgroundScheduler
 from src.database import MetricsDB
-from src.config import COLLECTION_INTERVAL, RETENTION_DAYS, LOG_LEVEL, DATA_SOURCE, DISK_IO_MAX_MBPS
+from src.config import COLLECTION_INTERVAL, LOG_LEVEL, DATA_SOURCE, DISK_IO_MAX_MBPS
+from src.retention import run_retention
 import logging
 
 try:
@@ -131,7 +130,7 @@ class MetricsCollector:
 
         # Every 100 collections (100 * 60s = ~1.67 hours), run cleanup.
         if self.collection_count % 100 == 0:
-            deleted = self.db.delete_old(days=RETENTION_DAYS)
+            deleted = run_retention(self.db)
             logger.info(f"cleanup: {deleted} rows deleted")
 
         self.collection_count += 1
@@ -165,4 +164,4 @@ if __name__ == "__main__":
     import time
     time.sleep(120)  # let it run 2 min, should have ~2 collections
     
-    collector.stop()
+    collector.stop()
