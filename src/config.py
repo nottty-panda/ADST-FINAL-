@@ -30,3 +30,6 @@ SMTP_USER = os.getenv("SMTP_USER", "")
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
 ALERT_FROM = os.getenv("ALERT_FROM", "")
 ALERT_TO = os.getenv("ALERT_TO", "")  # comma separated list
+# working hours used to split baselines (Monday to Friday, start inclusive, end exclusive, 0-24)
+BUSINESS_HOURS_START = int(os.getenv("BUSINESS_HOURS_START", "9"))
+BUSINESS_HOURS_END = int(os.getenv("BUSINESS_HOURS_END", "18"))

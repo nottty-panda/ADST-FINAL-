@@ -70,8 +70,14 @@ because the collector writes every 60 seconds by default.
 
 ## How anomalies are detected
 
-1. **Baseline:** the mean and standard deviation of the last 7 days, calculated separately for business hours
-   (Monday to Friday, 09:00 to 18:00) and nights (every other hour, including weekends).
+1. **Baseline:** the mean and standard deviation of the last 7 days, calculated separately for:
+   - `business_hours`: Monday to Friday, 09:00 to 18:00 (change with `BUSINESS_HOURS_START` and `BUSINESS_HOURS_END`),
+   - `weeknights`: Monday to Friday outside business hours,
+   - `weekends`: Saturday and Sunday,
+   - `nights`: every hour outside weekday business hours, weekends included. This is the general off-hours baseline.
+
+   A reading is compared with the baseline of its own kind of time. If `weeknights` or `weekends` has fewer than 300 readings
+   (for example in the first days of data), the reading is compared with `nights` instead. Each event reports the baseline it used in its `bucket` field.
 2. **A reading counts as a breach when both are true:**
    - it is at least 20% away from the baseline mean (a rise for every metric, a drop for `queries_per_sec`), and
    - it is at least 3 standard deviations away from the mean (`SIGMA_MULTIPLIER`), so normal jitter on noisy metrics is ignored.
@@ -111,6 +117,7 @@ One real problem often shows up in several metrics at once. `GET /incidents` mer
 | `LOG_LEVEL` | `DEBUG` | Python logging level |
 | `API_HOST` / `API_PORT` | `localhost` / `8000` | where the API listens |
 | `DATA_SOURCE` | `system` | `system` or `synthetic` |
+| `BUSINESS_HOURS_START` / `BUSINESS_HOURS_END` | `9` / `18` | weekday working hours (0 to 24) used to split the baselines |
 | `COLLECTOR_ENABLED` | `true` | start the collector together with the API |
 | `DISK_IO_MAX_MBPS` | `200` | disk throughput that counts as 100% busy |
 | `CACHE_TTL_SECONDS` | `30` | API cache lifetime, `0` = off |
