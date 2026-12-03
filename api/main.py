@@ -1,14 +1,25 @@
+# import json
+# from contextlib import asynccontextmanager
+#
+# from fastapi import FastAPI, HTTPException, Query, Response
+# from src.collector import MetricsCollector
+# from src.cache import TTLCache
+# from src.config import API_HOST, API_PORT, DATABASE_PATH, COLLECTOR_ENABLED, CACHE_TTL_SECONDS, ACCESS_LOG
+# from src.database import MetricsDB
+# from src.detector import AnomalyDetector, METRIC_NAMES
+import logging
 import json
 from contextlib import asynccontextmanager
+from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Query, Response
 from src.collector import MetricsCollector
 from src.cache import TTLCache
+from src.pagination import downsample, paginate
 from src.config import API_HOST, API_PORT, DATABASE_PATH, COLLECTOR_ENABLED, CACHE_TTL_SECONDS, ACCESS_LOG
 from src.database import MetricsDB
 from src.detector import AnomalyDetector, METRIC_NAMES
 import logging
-
 logger = logging.getLogger(__name__)
 db = MetricsDB(DATABASE_PATH)
 detector = AnomalyDetector(db)
@@ -57,25 +68,55 @@ def health():
 def get_metrics(
         name: str = Query(..., description="metric name"),
         start: str = Query(..., description="start time ISO"),
-        end: str = Query(..., description="end time ISO")
+        end: str = Query(..., description="end time ISO"),
+        limit: Optional[int] = None,
+        offset: int = 0,
+        max_points: Optional[int] = None,
 ):
     """
     get metrics for time range
     example: /metrics?name=latency_p95&start=2026-09-14T00:00:00&end=2026-09-15T00:00:00
+
+    long ranges: max_points (2-10000) averages the range down to that many points, each point
+    also carries the min and max of its group; limit (1-10000) and offset (>= 0) page through
+    the result.
     """
+    if limit is not None and not 1 <= limit <= 10000:
+        raise HTTPException(status_code=422, detail="limit must be between 1 and 10000")
+    if offset < 0:
+        raise HTTPException(status_code=422, detail="offset must be 0 or more")
+    if max_points is not None and not 2 <= max_points <= 10000:
+        raise HTTPException(status_code=422, detail="max_points must be between 2 and 10000")
+
     def build():
-        results = db.get_metrics(name, start, end)
+        rows = db.get_metrics(name, start, end)
+        raw_count = len(rows)
+        small = downsample(rows, max_points)
+        if small is not None:
+            rows = small
+        page, next_offset = paginate(rows, limit, offset)
+        if small is not None:
+            data = [{"ts": ts, "val": round(avg, 4), "min": round(lo, 4), "max": round(hi, 4)} for ts, avg, lo, hi in page]
+        else:
+            data = [{"ts": ts, "val": val} for ts, val in page]
         return _to_json({
             "metric": name,
             "start": start,
             "end": end,
-            "count": len(results),
-            "data": [{"ts": ts, "val": val} for ts, val in results]
+            "total": len(rows),  # rows available to page through (after any downsampling)
+            "count": len(page),  # rows in this response
+            "offset": offset,
+            "limit": limit,
+            "next_offset": next_offset,  # null on the last page
+            "downsampled_from": raw_count if small is not None else None,
+            "data": data,
         })
 
     try:
         # the cache keeps the finished JSON text, so a cache hit does no per-row work at all
-        return _json_response(metrics_cache.get_or_compute((name, start, end), build))
+        return _json_response(
+            metrics_cache.get_or_compute((name, start, end, limit, offset, max_points), build)
+        )
     except Exception as e:
         logger.error(f"query failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))

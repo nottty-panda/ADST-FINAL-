@@ -159,11 +159,11 @@ def anomalies(days, alert):
         )
 
     if alert:
-        from src.alerter import send_alert_mock
+        from src.alerter import send_alert
 
         click.echo()
         for e in events:
-            send_alert_mock(e["metric"], e["baseline_value"], e["peak_value"], e["severity"])
+            send_alert(e["metric"], e["baseline_value"], e["peak_value"], e["severity"])
 
 
 if __name__ == "__main__":
